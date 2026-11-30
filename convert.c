@@ -84,18 +84,16 @@ static void convert_uc8_nodc(void *iq_data,
         sum_power += (uint32_t)mag * (uint32_t)mag; \
     } while(0)
 
-    // 4 samples for each 8-byte load and store: this halves the memory accesses,
+    // 4 magnitudes for each 8-byte store: this reduces the memory accesses,
     // which helps cores with one load/store unit (Raspberry Pi 3, Cortex-A53)
-    // sample k is in bits 16 * k to 16 * k + 15 (little-endian only)
+    // sample k goes to bits 16 * k to 16 * k + 15 (little-endian only)
     for (i = 0; i < (nsamples / 4); ++i) {
-        uint64_t iq4, mag4;
-        memcpy(&iq4, in, sizeof(iq4));
+        uint16_t m0 = uc8_lookup[in[0]];
+        uint16_t m1 = uc8_lookup[in[1]];
+        uint16_t m2 = uc8_lookup[in[2]];
+        uint16_t m3 = uc8_lookup[in[3]];
         in += 4;
-        uint16_t m0 = uc8_lookup[iq4 & 0xFFFF];
-        uint16_t m1 = uc8_lookup[(iq4 >> 16) & 0xFFFF];
-        uint16_t m2 = uc8_lookup[(iq4 >> 32) & 0xFFFF];
-        uint16_t m3 = uc8_lookup[iq4 >> 48];
-        mag4 = (uint64_t) m3 << 48 | (uint64_t) m2 << 32 | (uint64_t) m1 << 16 | m0;
+        uint64_t mag4 = (uint64_t) m3 << 48 | (uint64_t) m2 << 32 | (uint64_t) m1 << 16 | m0;
         memcpy(mag_data, &mag4, sizeof(mag4));
         mag_data += 4;
         sum_level += m0 + m1 + m2 + m3;
