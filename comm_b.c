@@ -88,7 +88,13 @@ void decodeCommB(struct modesMessage *mm) {
 }
 
 static int decodeEmptyResponse(struct modesMessage *mm, bool store) {
-    for (unsigned i = 0; i < 7; ++i) {
+    // 40000000000000, 50000000000000 and 60000000000000 are probably the replies
+    // for BDS 4,0 5,0 and 6,0 when there is no data for them
+    unsigned char first = mm->MB[0];
+    if (first != 0 && first != 0x40 && first != 0x50 && first != 0x60) {
+        return 0;
+    }
+    for (unsigned i = 1; i < 7; ++i) {
         if (mm->MB[i] != 0) {
             return 0;
         }
@@ -878,7 +884,9 @@ static int decodeBDS44(struct modesMessage *mm, bool store) {
     int static_pressure = 0;
     int turbulence = 0;
     float humidity = 0;
-    if (met_source >= 0 && met_source <= 6) {
+    // 0 is invalid and everything above 4 is reserved. BDS 0,5 (airborne position)
+    // with type code 11 looks like source 5 with a valid wind.
+    if (met_source >= 1 && met_source <= 4) {
         score += 4;
     }
     else {
