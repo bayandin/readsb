@@ -37,6 +37,12 @@ struct errorinfo
     uint16_t padding;
 };
 
+// Tables for a quick check of the CRC, see crc.c
+#define SYNDROME_BITS 12
+extern uint32_t crc_nibble[24][16];
+extern uint64_t syndromes_short[(1 << SYNDROME_BITS) / 64];
+extern uint64_t syndromes_long[(1 << SYNDROME_BITS) / 64];
+
 void modesChecksumInit (int fixBits);
 uint32_t modesChecksum (uint8_t *msg, int bitlen);
 uint32_t modesChecksumBitSyndrome (int bit);

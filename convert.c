@@ -30,6 +30,24 @@ struct converter_state {
     float z1_Q;
 };
 
+// The magnitude for one UC8 sample
+static uint16_t uc8_magnitude(int i, int q) {
+    float fI, fQ, magsq;
+
+    fI = (i - 127.5) / 127.5;
+    fQ = (q - 127.5) / 127.5;
+    magsq = fI * fI + fQ * fQ;
+    //fprintf(stderr, "%d %d %.2f\n", i, q, magsq);
+    if (magsq > 1)
+        magsq = 1;
+    float mag = sqrtf(magsq);
+
+    return (uint16_t) (mag * 65535.0f + 0.5f);
+}
+
+#ifdef DEMOD_NEON
+#include "convert_neon.h"
+#else
 static uint16_t *uc8_lookup;
 
 static bool init_uc8_lookup() {
@@ -43,23 +61,13 @@ static bool init_uc8_lookup() {
     }
 
     for (int i = 0; i <= 255; i++) {
-        for (int q = 0; q <= 255; q++) {
-            float fI, fQ, magsq;
-
-            fI = (i - 127.5) / 127.5;
-            fQ = (q - 127.5) / 127.5;
-            magsq = fI * fI + fQ * fQ;
-            //fprintf(stderr, "%d %d %.2f\n", i, q, magsq);
-            if (magsq > 1)
-                magsq = 1;
-            float mag = sqrtf(magsq);
-
-            uc8_lookup[le16toh((i * 256) + q)] = (uint16_t) (mag * 65535.0f + 0.5f);
-        }
+        for (int q = 0; q <= 255; q++)
+            uc8_lookup[le16toh((i * 256) + q)] = uc8_magnitude(i, q);
     }
 
     return true;
 }
+#endif
 
 static void convert_uc8_nodc(void *iq_data,
         uint16_t *mag_data,
@@ -68,12 +76,16 @@ static void convert_uc8_nodc(void *iq_data,
         double *out_mean_level,
         double *out_mean_power) {
     uint16_t *in = iq_data;
-    unsigned i;
     uint64_t sum_level = 0;
     uint64_t sum_power = 0;
-    uint16_t mag;
 
     MODES_NOTUSED(state);
+
+#ifdef DEMOD_NEON
+    convert_uc8_neon(in, mag_data, nsamples, &sum_level, &sum_power);
+#else
+    unsigned i;
+    uint16_t mag;
 
     // Increases readability but no optimization
 #define DO_ONE_SAMPLE \
@@ -97,6 +109,7 @@ static void convert_uc8_nodc(void *iq_data,
     }
 
 #undef DO_ONE_SAMPLE
+#endif
 
     if (out_mean_level) {
         *out_mean_level = sum_level / 65536.0 / nsamples;
@@ -492,7 +505,11 @@ iq_convert_fn init_converter(input_format_t format,
 }
 
 void cleanup_converter(struct converter_state **state) {
+#ifdef DEMOD_NEON
+    sfree(uc8_folded);
+#else
     sfree(uc8_lookup);
+#endif
 #if defined(SC16Q11_TABLE_BITS)
     sfree(sc16q11_lookup);
 #endif

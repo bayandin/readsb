@@ -31,6 +31,12 @@ void icaoFilterDestroy();
 // Add an address to the filter
 void icaoFilterAdd (uint32_t addr);
 
+#ifdef DEMOD_NEON
+// A quick check for addresses that are not in the filter, see icao_filter.c
+#define ICAO_MAYBE_BITS 12
+extern uint64_t icao_filter_maybe[(1 << ICAO_MAYBE_BITS) / 64];
+#endif
+
 // Test if the given address matches the filter
 int icaoFilterTest (uint32_t addr);
 
