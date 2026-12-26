@@ -36,6 +36,13 @@ jobs:
           - os: ubuntu-24.04
             cc: gcc
             rtlsdr: "yes"
+          # arm64: the only builds with demod_neon.h and convert_neon.h
+          - os: ubuntu-22.04-arm
+            cc: gcc
+            rtlsdr: "yes"
+          - os: ubuntu-24.04-arm
+            cc: clang
+            rtlsdr: "yes"
     steps:
       - name: Checkout
         uses: actions/checkout@v7

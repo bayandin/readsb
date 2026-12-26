@@ -74,6 +74,7 @@ static struct {
     int *gains;
     int curGain;
     int tunerAgcEnabled;
+    atomic_bool settingGain; // the reader thread must not sleep, see rtlsdrCallback()
 } RTLSDR;
 
 //
@@ -91,6 +92,7 @@ void rtlsdrInitConfig() {
     RTLSDR.numgains = 0;
     RTLSDR.gains = NULL;
     RTLSDR.tunerAgcEnabled = 0;
+    RTLSDR.settingGain = false;
 }
 
 static int getClosestGainIndex(int target) {
@@ -105,7 +107,7 @@ static int getClosestGainIndex(int target) {
     return closest;
 }
 
-void rtlsdrSetGain(char *reason) {
+static void setGain(char *reason) {
     if (RTLSDR.use_rtl_agc && (Modes.gain == MODES_AUTO_GAIN || Modes.gain >= 520)) {
         Modes.gain = MODES_RTL_AGC;
     }
@@ -177,6 +179,13 @@ void rtlsdrSetGain(char *reason) {
             Modes.gain = newGain;
         }
     }
+}
+
+// sdrSetGain() holds a lock: only one call at a time
+void rtlsdrSetGain(char *reason) {
+    RTLSDR.settingGain = true;
+    setGain(reason);
+    RTLSDR.settingGain = false;
 }
 
 static void show_rtlsdr_devices() {
@@ -476,6 +485,26 @@ void rtlsdrCallback(unsigned char *buf, uint32_t len, void *ctx) {
 
     wakeDecode();
     unlockReader();
+
+    // libusb wakes this thread for each 16 kB USB packet, but only complete blocks are useful. Sleep until shortly before
+    // the next block is complete, then libusb collects many packets at once. The kernel fills the other blocks meanwhile.
+    // A block can't come before its last sample was received: compared with the sample clock, the smallest delay of the last
+    // 64 to 128 blocks is that of a block we had to wait for. Any delay beyond that is a backlog, and shortens the sleep.
+    // Every 16th block goes without sleep, so there is always a recent block we had to wait for.
+    // A gain change needs several USB transfers, and only this thread can complete them: no sleep until it is done.
+    static int64_t minDelay[2];
+    static uint32_t blocks;
+    int64_t delay = sysMicroseconds - (int64_t) (sampleCounter * 1e6 / Modes.sample_rate);
+    if (blocks % 64 == 0) {
+        minDelay[1] = blocks ? minDelay[0] : delay;
+        minDelay[0] = delay;
+    }
+    if (delay < minDelay[0])
+        minDelay[0] = delay;
+    int64_t backlog = delay - (minDelay[0] < minDelay[1] ? minDelay[0] : minDelay[1]);
+    int64_t sleepTime = block_duration * 1000 * 5 / 6 - backlog - (mono_micro_seconds() - sysMicroseconds);
+    if (++blocks % 16 && sleepTime >= 1000 && !RTLSDR.settingGain && !Modes.exit)
+        msleep(sleepTime / 1000);
 }
 
 void rtlsdrRun() {

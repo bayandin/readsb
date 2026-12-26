@@ -31,8 +31,26 @@ static struct errorinfo NO_ERRORS;
 #define MODES_GENERATOR_POLY 0xfff409U
 
 // CRC values for all single-byte messages;
-// used to speed up CRC calculation.
+// used to calculate crc_nibble.
 ALIGNED static uint32_t crc_table[256];
+
+// CRC of a half byte with k more data bytes after its byte: crc_nibble[2 * k + 1] for the high half and crc_nibble[2 * k] for the
+// low half. The CRC of a message is the XOR of these values, so the bytes do not have to wait for each other.
+// There is one byte more than in a long message: demod_neon.h calculates 2 bytes at a time.
+// A table for whole bytes needs half as many steps, but its 11 KB do not stay in a small L1 cache next to the samples.
+ALIGNED uint32_t crc_nibble[2 * (MODES_LONG_MSG_BYTES - 2)][16];
+
+// One bit for each value of the lowest 12 bits of the syndromes in the error tables, and of the syndromes that need no
+// correction: 0, for short messages (DF11) also the interrogator identifiers 1 to 0x7f.
+uint64_t syndromes_short[(1 << SYNDROME_BITS) / 64];
+uint64_t syndromes_long[(1 << SYNDROME_BITS) / 64];
+
+static void markSyndromes(uint64_t *bits, struct errorinfo *table, int size) {
+    for (int i = 0; i < size; i++) {
+        uint32_t s = table[i].syndrome & ((1 << SYNDROME_BITS) - 1);
+        bits[s / 64] |= 1ULL << (s % 64);
+    }
+}
 
 // Syndrome values for all single-bit errors;
 // used to speed up construction of error-
@@ -56,6 +74,14 @@ static void initLookupTables() {
         crc_table[i] = c & 0x00ffffff;
     }
 
+    for (i = 0; i < 32; ++i) {
+        uint32_t c = crc_table[i < 16 ? i : (i - 16) << 4];
+        for (int k = 0; k < MODES_LONG_MSG_BYTES - 2; ++k) {
+            crc_nibble[2 * k + i / 16][i % 16] = c;
+            c = ((c << 8) & 0xffffff) ^ crc_table[c >> 16];
+        }
+    }
+
     memset(msg, 0, sizeof (msg));
     for (i = 0; i < 112; ++i) {
         msg[i / 8] ^= 1 << (7 - (i & 7));
@@ -71,16 +97,15 @@ uint32_t modesChecksumBitSyndrome(int bit) {
 
 uint32_t modesChecksum(uint8_t *message, int bits) {
     uint32_t rem = 0;
-    int i;
+    int i, k;
     int n = bits / 8;
 
     assert(bits % 8 == 0);
-    assert(n >= 3);
+    assert(n >= 3 && n <= MODES_LONG_MSG_BYTES);
 
-    for (i = 0; i < n - 3; ++i) {
-        rem = (rem << 8) ^ crc_table[message[i] ^ ((rem & 0xff0000) >> 16)];
-        rem = rem & 0xffffff;
-    }
+    // k: the data bytes after byte i
+    for (i = 0, k = n - 4; k >= 0; ++i, --k)
+        rem ^= crc_nibble[2 * k + 1][message[i] >> 4] ^ crc_nibble[2 * k][message[i] & 15];
 
     rem = rem ^ (message[n - 3] << 16) ^ (message[n - 2] << 8) ^ (message[n - 1]);
     return rem;
@@ -380,6 +405,13 @@ void modesChecksumInit(int fixBits) {
             fprintf(stderr, "done.\n");
             break;
     }
+
+    memset(syndromes_short, 0, sizeof (syndromes_short));
+    memset(syndromes_long, 0, sizeof (syndromes_long));
+    syndromes_short[0] = syndromes_short[1] = ~0ULL;
+    syndromes_long[0] = 1;
+    markSyndromes(syndromes_short, bitErrorTable_short, bitErrorTableSize_short);
+    markSyndromes(syndromes_long, bitErrorTable_long, bitErrorTableSize_long);
 }
 
 // Given an error syndrome and message length, return
@@ -404,6 +436,12 @@ struct errorinfo *modesChecksumDiagnose(uint32_t syndrome, int bitlen) {
     }
 
     if (!table)
+        return NULL;
+
+    // most syndromes are not in the table: check this first, without the search
+    const uint64_t *bits = (bitlen == 56) ? syndromes_short : syndromes_long;
+    uint32_t low = syndrome & ((1 << SYNDROME_BITS) - 1);
+    if (!((bits[low / 64] >> (low % 64)) & 1))
         return NULL;
 
     ei.syndrome = syndrome;

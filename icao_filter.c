@@ -36,6 +36,17 @@ static uint32_t *icao_filter_active;
 
 static uint32_t occupied;
 
+#ifdef DEMOD_NEON
+// One bit for each value of the lowest 12 bits of an address: 0 if no address in the filter ends with these bits.
+uint64_t icao_filter_maybe[(1 << ICAO_MAYBE_BITS) / 64];
+
+static inline void setMaybe(uint64_t *bits, uint32_t addr) {
+    uint32_t low = addr & ((1 << ICAO_MAYBE_BITS) - 1);
+    // atomic, because the words have the bits of many addresses. No address may lose its bit: the demodulator would reject its messages.
+    __atomic_fetch_or(&bits[low / 64], 1ULL << (low % 64), __ATOMIC_RELAXED);
+}
+#endif
+
 static inline uint32_t filterHash(uint32_t addr) {
     return addrHash(addr, filterBits);
 }
@@ -56,6 +67,9 @@ void icaoFilterInit() {
     memset(icao_filter_a, 0xFF, filterSize);
     memset(icao_filter_b, 0xFF, filterSize);
     icao_filter_active = icao_filter_a;
+#ifdef DEMOD_NEON
+    memset(icao_filter_maybe, 0, sizeof (icao_filter_maybe));
+#endif
 }
 void icaoFilterDestroy() {
     sfree(icao_filter_a);
@@ -112,6 +126,14 @@ void icaoFilterExpire() {
     if (occupied < filterBuckets / 9 && filterBits > MINBITS) {
         icaoFilterResize(filterBits - 1);
     }
+#ifdef DEMOD_NEON
+    // the addresses in the active table stay in the filter
+    uint64_t maybe[(1 << ICAO_MAYBE_BITS) / 64] = { 0 };
+    for (uint32_t i = 0; i < filterBuckets; i++) {
+        if (icao_filter_active[i] != EMPTY)
+            setMaybe(maybe, icao_filter_active[i]);
+    }
+#endif
     // reset occupied count
     occupied = 0;
     if (icao_filter_active == icao_filter_a) {
@@ -122,6 +144,9 @@ void icaoFilterExpire() {
         memset(icao_filter_a, 0xFF, filterSize);
         icao_filter_active = icao_filter_a;
     }
+#ifdef DEMOD_NEON
+    memcpy(icao_filter_maybe, maybe, sizeof (icao_filter_maybe));
+#endif
 }
 
 void icaoFilterAdd(uint32_t addr) {
@@ -140,7 +165,11 @@ void icaoFilterAdd(uint32_t addr) {
             return;
         }
         occupied++;
-        icao_filter_active[h] = addr;
+#ifdef DEMOD_NEON
+        // before the address is in the table: an address that the filter accepts always has its bit
+        setMaybe(icao_filter_maybe, addr);
+#endif
+        __atomic_store_n(&icao_filter_active[h], addr, __ATOMIC_RELEASE);
     }
 
     if (occupied > filterBuckets / 3 && filterBits < MAXBITS) {

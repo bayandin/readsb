@@ -475,6 +475,12 @@ static inline void munmap_or_exit(void *ptr, size_t size, const char *file, int 
 #define cmCalloc(size) calloc_or_exit(0, size, __FILE__, __LINE__)
 #endif
 
+// AArch64: NEON versions of the UC8 conversion and the 2.4 MHz demodulator, see convert_neon.h and demod_neon.h
+// Build with -DDISABLE_DEMOD_NEON to use the C code instead. The results are the same.
+#if defined(__aarch64__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && !defined(DISABLE_DEMOD_NEON)
+#define DEMOD_NEON
+#endif
+
 // Include subheaders after all the #defines are in place
 
 #include "toString.h"

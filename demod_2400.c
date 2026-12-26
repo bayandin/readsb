@@ -71,24 +71,24 @@
 // Checking a set of correlation functions using the above sample:
 // make && ./readsb --device-type ifile --ifile sample.dat --quiet --stats
 
-static inline __attribute__((always_inline)) int slice_phase0(uint16_t *m) {
+static inline __attribute__((always_inline)) int slice_phase0(const uint16_t *m) {
     return 18 * m[0] - 15 * m[1] - 3 * m[2];
 }
 
-static inline __attribute__((always_inline)) int slice_phase1(uint16_t *m) {
+static inline __attribute__((always_inline)) int slice_phase1(const uint16_t *m) {
     return 14 * m[0] - 5 * m[1] - 9 * m[2];
 }
 
 // slightly DC unbalanced but better results
-static inline __attribute__((always_inline)) int slice_phase2(uint16_t *m) {
+static inline __attribute__((always_inline)) int slice_phase2(const uint16_t *m) {
     return 16 * m[0] + 5 * m[1] - 20 * m[2];
 }
 
-static inline __attribute__((always_inline)) int slice_phase3(uint16_t *m) {
+static inline __attribute__((always_inline)) int slice_phase3(const uint16_t *m) {
     return 7 * m[0] + 11 * m[1] - 18 * m[2];
 }
 
-static inline __attribute__((always_inline)) int slice_phase4(uint16_t *m) {
+static inline __attribute__((always_inline)) int slice_phase4(const uint16_t *m) {
     return 4 * m[0] + 15 * m[1] - 20 * m[2] + 1 * m[3];
 }
 
@@ -128,6 +128,9 @@ static void init_bitsets()
 }
 
 
+#ifdef DEMOD_NEON
+#include "demod_neon.h"
+#else
 // extract one byte from the mag buffers using slice_phase functions
 // advance pPtr and phase
 static inline __attribute__((always_inline)) uint8_t slice_byte(uint16_t **pPtr, int *phase) {
@@ -322,12 +325,16 @@ static inline __attribute__((always_inline)) uint32_t precheck_window(const uint
     return ((mask[w] >> b) | ((mask[w + 1] << 1) << (63 - b))) & ((1u << 10) - 1);
 }
 
+#endif
+
 //
 // Given 'mlen' magnitude samples in 'm', sampled at 2.4MHz,
 // try to demodulate some Mode S messages.
 //
 void demodulate2400(struct mag_buf *mag) {
+#ifndef DEMOD_NEON
     unsigned char msg1[MODES_LONG_MSG_BYTES], msg2[MODES_LONG_MSG_BYTES], *msg;
+#endif
 
     unsigned char *bestmsg = NULL;
     int bestscore;
@@ -339,10 +346,16 @@ void demodulate2400(struct mag_buf *mag) {
     uint64_t sum_scaled_signal_power = 0;
 
     // initialize bitsets on first call
-    if (!valid_df_short_bitset)
+    if (!valid_df_short_bitset) {
         init_bitsets();
+#ifdef DEMOD_NEON
+        init_reject_rules();
+#endif
+    }
 
+#ifndef DEMOD_NEON
     msg = msg1;
+#endif
 
     // advance ifile artificial clock even if we don't receive anything
     if (Modes.sdr_type == SDR_IFILE && Modes.synthetic_now) {
@@ -352,8 +365,6 @@ void demodulate2400(struct mag_buf *mag) {
     uint16_t *pa = m;
     uint16_t *stop = m + mlen;
 
-    uint16_t *statsProgress = m;
-
     const uint32_t statsWindow = MODES_SHORT_MSG_SAMPLES / 2; // half a short message
     uint32_t loudEvents = 0;
     uint32_t noiseLowSamples = 0;
@@ -361,6 +372,20 @@ void demodulate2400(struct mag_buf *mag) {
     const uint32_t loudThreshold = Modes.loudThreshold * Modes.loudThreshold * statsWindow;
     const uint32_t noiseLowThreshold = Modes.noiseLowThreshold * Modes.noiseLowThreshold * statsWindow;
     const uint32_t noiseHighThreshold = Modes.noiseHighThreshold * Modes.noiseHighThreshold * statsWindow;
+
+#ifdef DEMOD_NEON
+    _Static_assert(NOISE_WINDOW == MODES_SHORT_MSG_SAMPLES / 2, "the window of the C code");
+    struct demod_batch batch;
+    batch.m = m;
+    batch.mlen = mlen;
+    // reduce number of preamble detections if we recently dropped samples
+    batch.threshold = Modes.stats_15min.samples_dropped ? imax(PREAMBLE_THRESHOLD_PIZERO, Modes.preambleThreshold) : Modes.preambleThreshold;
+    batch.noise = (struct noise_windows) { .loudThreshold = loudThreshold, .lowThreshold = noiseLowThreshold, .highThreshold = noiseHighThreshold };
+    memset(batch.phase_count, 0, sizeof (batch.phase_count));
+    batch.rejected_bad = batch.rejected_unknown = 0;
+    start_chunk(&batch, 0, 0);
+#else
+    uint16_t *statsProgress = m;
 
     // let's have the old slower code in here
     // it should do the same as the fancy new method
@@ -374,9 +399,9 @@ void demodulate2400(struct mag_buf *mag) {
             return;
         }
     }
+#endif
 
     for (; pa < stop; pa++) {
-        int32_t pa_mag, base_noise, ref_level;
         int msglen;
 
         // Look for a message starting at around sample 0 with phase offset 3..7
@@ -391,6 +416,14 @@ void demodulate2400(struct mag_buf *mag) {
         // phase 6: 0/4\2 2/4\0 0 0 0 2/4\0/5\1 0 0 0 0 0 0 X2
         // phase 7: 0/3 3\1/5\0 0 0 0 1/5\0/4\2 0 0 0 0 0 0 X3
 
+#ifdef DEMOD_NEON
+        pa = m + next_message(&batch, pa - m);
+        if (!(pa < stop))
+            break;
+        bestmsg = batch.msg;
+        bestscore = batch.score;
+        bestphase = batch.phase;
+#else
         if (Modes.autoGain && pa >= statsProgress) {
             uint32_t magSum = 0;
             for (uint32_t i = 0; i < statsWindow; i++) {
@@ -432,6 +465,8 @@ after_pre:
         // do not decode at these positions
         if (!(pa < stop))
             continue;
+
+        int32_t pa_mag, base_noise, ref_level;
 
         // 5 noise samples
         base_noise = pa[5] + pa[8] + pa[16] + pa[17] + pa[18];
@@ -488,6 +523,7 @@ after_pre:
         // no preamble detected
         if (bestscore == -42)
             continue;
+#endif
 
         // we had at least one phase greater than the preamble threshold
         // and used scoremodesmessage on those bytes
@@ -572,12 +608,32 @@ after_pre:
         //pa += msglen * 12 / 5;
         //
         // let's test something, only jump part of the message and let the preamble detection handle the rest.
+#ifdef DEMOD_NEON
+        if (Modes.autoGain)
+            measure_noise(&batch.noise, m, pa - m);
+        batch.noise.visited = pa - m + msglen * 8 / 4 + 1;
+#endif
         pa += msglen * 8 / 4;
 
         // Pass data to the next layer
         netUseMessage(mm);
     }
 
+#ifdef DEMOD_NEON
+    if (Modes.autoGain && mlen)
+        measure_noise(&batch.noise, m, mlen - 1);
+    loudEvents = batch.noise.loudEvents;
+    noiseLowSamples = batch.noise.lowSamples;
+    noiseHighSamples = batch.noise.highSamples;
+
+    for (uint32_t i = 1; i < 8; i++) {
+        for (uint32_t phase = 0; phase < 5; phase++)
+            Modes.stats_current.demod_preamblePhase[phase] += (i >> (phase / 2) & 1) ? batch.phase_count[i] : 0;
+    }
+    Modes.stats_current.demod_preambles += batch.rejected_bad + batch.rejected_unknown;
+    Modes.stats_current.demod_rejected_unknown_icao += batch.rejected_unknown;
+    Modes.stats_current.demod_rejected_bad += batch.rejected_bad;
+#endif
     mag->loudEvents = loudEvents;
     mag->noiseLowSamples = noiseLowSamples;
     mag->noiseHighSamples = noiseHighSamples;

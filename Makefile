@@ -200,11 +200,11 @@ viewadsb: readsb
 	cp readsb viewadsb
 
 clean:
-	rm -f *.o uat2esnt/*.o oneoff/*.o compat/clock_gettime/*.o compat/clock_nanosleep/*.o compat/apple/*.o readsb viewadsb cprtests crctests oneoff/convert_benchmark
+	rm -f *.o uat2esnt/*.o oneoff/*.o compat/clock_gettime/*.o compat/clock_nanosleep/*.o compat/apple/*.o readsb viewadsb cprtests crctests neontests oneoff/convert_benchmark
 
-.PHONY: test cprtest crctest
+.PHONY: test cprtest crctest neontest
 
-test: cprtest crctest
+test: cprtest crctest neontest
 
 cprtest: cprtests
 	./cprtests
@@ -212,8 +212,14 @@ cprtest: cprtests
 crctest: crctests
 	./crctests 1 2
 
+neontest: neontests
+	./neontests
+
 cprtests: cpr.o cprtests.o
 	$(CC) $(CFLAGS) -o $@ $^ -lm
+
+neontests: neontests.o neontests_c.o mode_s.o mode_ac.o comm_b.o ais_charset.o crc.o icao_filter.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lm
 
 crctests: crc.c crc.h
 	$(CC) $(CFLAGS) -DCRCDEBUG -o $@ $<
